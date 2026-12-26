@@ -1,0 +1,39 @@
+# Local VITURE SDK and vendor packages
+/SDK/
+*.dylib
+*.zip
+*.dmg
+*.framework/
+
+# App bundles and local build products
+.build-stack/
+*.app/
+.build*/
+DerivedData/
+*.dSYM/
+*.o
+/BeastBridge
+/DisplayCheck
+/ModeList
+/FullSize
+/TestWide
+
+# macOS and Xcode
+.DS_Store
+xcuserdata/
+*.xcuserstate
+
+/dist/
+
+# Local development and signing material
+.env*
+*.p12
+*.pfx
+*.mobileprovision
+*.provisionprofile
+*.pem
+*.key
+*.cer
+*.pkg
+*.xcarchive/
+*.log

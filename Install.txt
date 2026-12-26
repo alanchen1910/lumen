@@ -1,0 +1,13 @@
+Lumen for Apple silicon
+
+Copy Lumen.app to Applications and eject the disk image. Open the installed app.
+Choose Show Lumen from the eyeglasses menu. Allow Screen & System Audio Recording
+for live desktops. Connect one VITURE Beast via USB-C and hold R1 facing forward.
+Use the green window button to move apps to Lumen Upper and Lumen Lower.
+
+Control–Option–Escape stops the session. Move important windows back first.
+Choose User Guide in the menu bar for controls, configuration and troubleshooting.
+
+Lumen is an independent project. VITURE does not provide or endorse it.
+See LICENSE, VITURE-LICENSE.txt and VITURE-NOTICE.txt in the app's Resources
+folder for the separate licenses governing the application and SDK components.
