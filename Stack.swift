@@ -54,6 +54,11 @@ extension NSScreen {
     UserDefaults.standard.object(forKey: "isolateBeast") as? Bool ?? true
   private var originalOutput: CGRect?
   private var parkedOutput: CGRect?
+  let lean = LeanController()
+  var canLean: Bool { active && live && useWide && movement == .slide && usingGlasses && !busy }
+  func setLean(_ enabled: Bool) {
+    if !enabled { lean.stop() } else if canLean, let renderer { lean.start(renderer) }
+  }
   @Published var active = false
   @Published var busy = false
   @Published var live = false
@@ -83,6 +88,7 @@ extension NSScreen {
     Movement(rawValue: UserDefaults.standard.string(forKey: "stackMovement") ?? "") ?? .slide
   {
     didSet {
+      if movement != .slide { lean.stop() }
       UserDefaults.standard.set(movement.rawValue, forKey: "stackMovement")
       guard usingGlasses && useWide else { return }
       renderer?.slide = movement == .slide
@@ -190,7 +196,21 @@ extension NSScreen {
       UserDefaults.standard.set(vertical, forKey: "r1VerticalPixels")
     }
   }
-  func centerChin() { renderer?.resetChin() }
+  @Published var rollCorrection = UserDefaults.standard.double(forKey: "r1RollDegrees") {
+    didSet {
+      renderer?.rollDegrees = Float(rollCorrection)
+      UserDefaults.standard.set(rollCorrection, forKey: "r1RollDegrees")
+    }
+  }
+  var slideHeight: Int {
+    Int(
+      (1200 * SlideAlignment(vertical: Float(vertical / 600), degrees: Float(rollCorrection)).fit)
+        .rounded())
+  }
+  func centerChin() {
+    renderer?.resetChin()
+    lean.zero()
+  }
   @Published var layout = StackRenderer.Layout.both {
     didSet {
       if usingGlasses {
@@ -245,6 +265,82 @@ extension NSScreen {
   }
   @Published var permitted = CGPreflightScreenCaptureAccess()
   private var streams: [SCStream] = []
+  private var captureID = UUID()
+  private var wakePolicy = WakePolicy()
+  private var lostReason = "Lost a display or tracking signal."
+  private var recovering = false
+  var sleeping: Bool { wakePolicy.sleeping }
+  var recoveryPending: Bool { recovering || (live && wakePolicy.pending) }
+
+  func prepareForSleep() {
+    wakePolicy.sleep()
+    guard live else { return }
+    lean.stop()
+    status = "Waiting for displays to wake…"
+    renderer?.view.isPaused = true
+    window?.orderOut(nil)
+    NSLog("Lumen paused live displays for sleep")
+  }
+
+  func didWake() {
+    wakePolicy.wake(at: ProcessInfo.processInfo.systemUptime, live: live)
+    if live && wakePolicy.pending { status = "Waiting for the Beast to reconnect…" }
+  }
+
+  private func recoverAfterWake(_ scene: StackRenderer) async {
+    guard live, !busy, !recovering, renderer === scene else { return }
+    guard CGPreflightScreenCaptureAccess() else {
+      await stop("Screen Recording access is required to restore desktops.")
+      return
+    }
+    recovering = true
+    busy = true
+    defer {
+      recovering = false
+      busy = false
+    }
+    status = "Restoring desktops…"
+    let savedLayout = layout
+    let outputMode = NSScreen.beast.flatMap { CGDisplayCopyDisplayMode($0.displayID) }
+    let modeReady =
+      !usingGlasses
+      || (outputMode?.pixelWidth == (useWide ? 3840 : 1920) && outputMode?.pixelHeight == 1200)
+    let poseReady = process == nil || (process?.isRunning == true && scene.motion.age < 2)
+    if ids.count == 2 && ids.allSatisfy({ CGDisplayIsActive($0) == 1 }) && modeReady && poseReady {
+      for attempt in 1...2 {
+        guard live, renderer === scene, !sleeping else { return }
+        endCaptures()
+        scene.renewFeeds()
+        do {
+          try await startCaptures(scene)
+          guard live, renderer === scene, !sleeping, let output = NSScreen.beast else { return }
+          updateRouting(scene, output: output)
+          window?.setFrame(output.frame, display: true)
+          scene.view.isPaused = false
+          window?.orderFrontRegardless()
+          status = "Desktops restored. Hold R1 to recenter."
+          NSLog("Lumen resumed both captures on existing displays")
+          return
+        } catch {
+          NSLog("Lumen capture restore attempt %d failed: %@", attempt, error.localizedDescription)
+          if attempt == 1 { try? await Task.sleep(for: .seconds(2)) }
+        }
+      }
+    }
+    guard live, renderer === scene, !sleeping else { return }
+    NSLog("Lumen rebuilding desktop session after wake")
+    // This task is the old watchdog. Leave it running until the new session
+    // owns a replacement, so cleanup cannot cancel its own restart.
+    watchdog = nil
+    let savedMode = originalMode
+    await stop("Restoring the workspace…")
+    guard !sleeping, NSScreen.beast != nil, CGPreflightScreenCaptureAccess() else { return }
+    await start(true)
+    if live {
+      if let savedMode { originalMode = savedMode }
+      if usingGlasses { layout = savedLayout }
+    }
+  }
   private var renderer: StackRenderer?
   private var window: NSWindow?
   private var process: Process?
@@ -345,7 +441,7 @@ extension NSScreen {
 
   func start(_ desktop: Bool, glassesPreview: Bool = false) async {
     let onGlasses = desktop || glassesPreview
-    guard !busy && !active else { return }
+    guard !busy && !active && !sleeping else { return }
     busy = true
     defer { busy = false }
     do {
@@ -477,6 +573,7 @@ extension NSScreen {
         scene.invertPitch = reversePitch
         scene.horizontalPixels = Float(horizontal)
         scene.verticalPixels = Float(vertical)
+        scene.rollDegrees = Float(rollCorrection)
         scene.gestureUp = Float(gestureUp)
         scene.gestureDown = Float(gestureDown)
         scene.upperTilt = Float(upperTilt)
@@ -515,6 +612,20 @@ extension NSScreen {
         while let self, !Task.isCancelled {
           try? await Task.sleep(for: .seconds(1))
           if Task.isCancelled { return }
+          if self.busy || self.sleeping || self.recovering { continue }
+          let now = ProcessInfo.processInfo.systemUptime
+          if self.live && self.wakePolicy.pending {
+            switch self.wakePolicy.action(at: now, connected: NSScreen.beast != nil) {
+            case .wait: continue
+            case .restore:
+              await self.recoverAfterWake(scene)
+              if self.renderer !== scene { return }
+              continue
+            case .close:
+              await self.stop(self.lostReason)
+              return
+            }
+          }
           if self.usingGlasses && self.hybrid && self.chinScroll && scene.motion.age > 2 {
             scene.chinScroll = false
             self.status =
@@ -524,6 +635,11 @@ extension NSScreen {
           if NSScreen.beast == nil || (!self.usingGlasses && scene.motion.age > 2)
             || !self.ids.allSatisfy(online.contains)
           {
+            if self.live {
+              self.lostReason = "Lost a display or tracking signal."
+              self.wakePolicy.interrupted(at: now)
+              continue
+            }
             await self.stop("Lost a display or tracking signal.")
             return
           }
@@ -648,6 +764,12 @@ extension NSScreen {
     }
     try arrange(isolating: isolate)
     try await Task.sleep(for: .milliseconds(600))
+    try await startCaptures(scene)
+  }
+
+  private func startCaptures(_ scene: StackRenderer) async throws {
+    let generation = UUID()
+    captureID = generation
     let content = try await SCShareableContent.excludingDesktopWindows(
       false, onScreenWindowsOnly: true)
     for (i, id) in ids.enumerated() {
@@ -662,7 +784,13 @@ extension NSScreen {
       settings.queueDepth = 3
       settings.showsCursor = true
       let feed = scene.feeds[i]
-      feed.failed = { [weak self] reason in Task { @MainActor in await self?.stop(reason) } }
+      feed.failed = { [weak self] error in
+        Task { @MainActor in
+          guard let self, self.captureID == generation else { return }
+          self.lostReason = error.localizedDescription
+          self.wakePolicy.interrupted(at: ProcessInfo.processInfo.systemUptime)
+        }
+      }
       let stream = SCStream(
         filter: SCContentFilter(display: screen, excludingWindows: []), configuration: settings,
         delegate: feed)
@@ -682,6 +810,7 @@ extension NSScreen {
 
   // App termination must not wait on a capture callback that needs the run loop.
   private func endCaptures() {
+    captureID = UUID()
     for stream in streams { stream.stopCapture(completionHandler: nil) }
     streams = []
   }
@@ -689,6 +818,8 @@ extension NSScreen {
   func stop(_ reason: String = "Stopped.", force: Bool = false) async {
     guard !stopping && (active || force) else { return }
     stopping = true
+    wakePolicy.clear()
+    lean.stop()
     busy = true
     status = "Closing the stack…"
     active = false
@@ -733,7 +864,7 @@ extension NSScreen {
     }
     parkedOutput = nil
     originalOutput = nil
-    if let originalMode {
+    if let originalMode, !recovering {
       if usingGlasses && NSScreen.beast != nil {
         do {
           _ = try await request(originalMode == "64" ? "wide" : "single")
@@ -757,6 +888,7 @@ extension NSScreen {
 
 @MainActor final class StackDelegate: NSObject, NSApplicationDelegate {
   let stack = Stack()
+  private var launchLean = CommandLine.arguments.contains("--test-lean")
   let session = Session()
   let login = LoginItem()
   private var trigger = ConnectionTrigger()
@@ -792,14 +924,15 @@ extension NSScreen {
 
   private func scheduleConnectionCheck() {
     pendingConnection?.cancel()
+    guard !stack.sleeping else { return }
     pendingConnection = Task { [weak self] in
       do { try await Task.sleep(for: .milliseconds(1200)) } catch { return }
-      guard let self else { return }
+      guard let self, !self.stack.sleeping else { return }
       self.session.refresh()
       self.stack.refreshGeometry()
       let connected = NSScreen.beast != nil
       let busy = self.stack.busy || self.session.busy
-      if busy {
+      if busy || self.stack.recoveryPending {
         self.scheduleConnectionCheck()
         return
       }
@@ -815,12 +948,34 @@ extension NSScreen {
       }
       self.pendingConnection = nil
       await self.stack.start(true)
+      if self.launchLean && self.stack.canLean {
+        self.launchLean = false
+        self.showControls()
+        self.stack.setLean(true)
+      }
     }
   }
 
+  @objc private func willSleep(_ notification: Notification) {
+    pendingConnection?.cancel()
+    stack.prepareForSleep()
+  }
+  @objc private func didWake(_ notification: Notification) {
+    stack.didWake()
+    scheduleConnectionCheck()
+  }
+
   func applicationDidFinishLaunching(_ notification: Notification) {
+    let center = NSWorkspace.shared.notificationCenter
+    for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification] {
+      center.addObserver(self, selector: #selector(willSleep(_:)), name: name, object: nil)
+    }
+    for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+      center.addObserver(self, selector: #selector(didWake(_:)), name: name, object: nil)
+    }
     let controlsOnly =
       CommandLine.arguments.contains("--controls") || NSEvent.modifierFlags.contains(.shift)
+    signal(SIGPIPE, SIG_IGN)
     session.refresh()
     if CommandLine.arguments.contains("--enable-login") { login.setEnabled(true) }
     if controlsOnly {
@@ -858,6 +1013,53 @@ extension NSScreen {
   }
 }
 
+struct LeanPanel: View {
+  @ObservedObject var stack: Stack
+  @ObservedObject var controller: LeanController
+  var body: some View {
+    GroupBox {
+      VStack(alignment: .leading, spacing: 10) {
+        HStack {
+          Toggle("Lean to zoom", isOn: Binding(get: { controller.enabled }, set: stack.setLean))
+            .toggleStyle(.switch).controlSize(.small)
+          Spacer()
+          if controller.enabled {
+            Text("\(controller.percent)%").monospacedDigit()
+            Button("Zero lean") { controller.zero() }
+          }
+        }
+        Text(
+          controller.status.isEmpty
+            ? "Uses the Beast camera locally while enabled. Hold R1 to reset." : controller.status
+        )
+        .font(.callout).foregroundStyle(.secondary)
+        if controller.enabled {
+          Grid(alignment: .leading, horizontalSpacing: 12) {
+            GridRow {
+              Text("Sensitivity")
+              Picker("Sensitivity", selection: $controller.sensitivity) {
+                ForEach([2.0, 4.0, 6.0], id: \.self) { value in Text("\(Int(value))×").tag(value) }
+              }.pickerStyle(.segmented).labelsHidden()
+            }
+            GridRow {
+              Text("Maximum zoom")
+              Slider(value: $controller.cap, in: 105...142, step: 1).accessibilityLabel(
+                "Maximum zoom")
+              Text("\(Int(controller.cap))%").monospacedDigit()
+            }
+            GridRow {
+              Text("Smoothing")
+              Slider(value: $controller.smoothing, in: 0.5...2, step: 0.1).accessibilityLabel(
+                "Smoothing")
+              Text(String(format: "%.1f×", controller.smoothing)).monospacedDigit()
+            }
+          }
+        }
+      }.padding(6)
+    }
+  }
+}
+
 struct Controls: View {
   @ObservedObject var model: Stack
   var body: some View {
@@ -890,6 +1092,7 @@ struct Controls: View {
           Text("Snap").tag(Stack.Movement.snap)
         }.pickerStyle(.segmented).disabled(model.busy)
       }
+      if model.canLean { LeanPanel(stack: model, controller: model.lean) }
       if model.active {
         if model.usingGlasses {
           Picker("View", selection: $model.layout) {
@@ -929,6 +1132,16 @@ struct Controls: View {
                     Button("Reset") { model.vertical = 0 }
                   }
                 }
+                if model.useWide && model.movement == .slide {
+                  GridRow {
+                    Text("R1 rotation")
+                    Slider(value: $model.rollCorrection, in: -3...3, step: 0.1)
+                      .accessibilityLabel("R1 rotation")
+                      .help("Positive raises the left edge. Negative raises the right edge.")
+                    Text(String(format: "%+.1f°", model.rollCorrection)).monospacedDigit()
+                    Button("Reset") { model.rollCorrection = 0 }
+                  }
+                }
               }
             }
             if model.useWide && model.movement == .slide {
@@ -946,9 +1159,11 @@ struct Controls: View {
             }
             TimelineView(.periodic(from: .now, by: 0.15)) { _ in
               Text(model.recenterStatus).font(.callout)
-              if model.useWide && model.movement == .slide && model.vertical != 0 {
+              if model.useWide && model.movement == .slide
+                && (model.vertical != 0 || abs(model.rollCorrection) > 0.001)
+              {
                 Text(
-                  "After R1 · \(1200 - 2 * abs(Int(model.vertical))) px high. Reset vertical to use all 1200 px."
+                  "After R1 · \(model.slideHeight) px high. Reset vertical and rotation for full height."
                 )
                 .font(.caption).foregroundStyle(.secondary)
               }
@@ -1193,7 +1408,7 @@ struct LumenWindow: View {
       MenuBarExtra("Lumen", systemImage: "eyeglasses") {
         LumenMenu(
           delegate: delegate, stack: delegate.stack, session: delegate.session,
-          login: delegate.login
+          login: delegate.login, lean: delegate.stack.lean
         )
         .onAppear {
           delegate.login.refresh()

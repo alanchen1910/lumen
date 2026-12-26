@@ -30,8 +30,15 @@ import MetalKit
     router.previous = nil
     let aligned = router.route(
       CGPoint(x: -132, y: -660), layout: .upper,
-      transform: SIMD4(1, 0, 60 / 1920, 0), verticalOffset: 0.1, dragging: false)!
+      transform: SIMD4(1, 0, 60 / 1920, 0), alignment: SlideAlignment(vertical: 0.1),
+      dragging: false)!
     precondition(abs(aligned.x - 3008) < 1 && abs(aligned.y + 540) < 1)
+    router.previous = nil
+    let zoomed = router.route(
+      CGPoint(x: -192, y: -600), layout: .lower, transform: SIMD4(1, 0, 0, 0),
+      alignment: SlideAlignment(zoom: 1.4, pivot: SIMD2(0.7, 0.7)), dragging: false)!
+    precondition(abs(zoomed.x - 3264) < 0.1 && abs(zoomed.y - 432) < 0.1)
+    print("Zoomed pointer transform passed")
     print("Pointer mapping, offset, split, hidden display, laptop return and drag checks passed")
     let mac = CGRect(x: 0, y: 0, width: 1728, height: 1117)
     let beast = CGRect(x: -3840, y: 0, width: 3840, height: 1200)
@@ -63,6 +70,27 @@ import MetalKit
     precondition(route(-100, 300, 0) == nil)
     precondition(left.contains(route(-10, 1200, 0)!))
     precondition(route(200, 200, 0) == nil)
+    // The two virtual displays meet at y = 559 on the test Mac.
+    var stacked = StackPointer(
+      output: requested, lower: CGRect(origin: parked.lower, size: router.lower.size),
+      upper: CGRect(origin: parked.upper, size: router.upper.size), laptop: mac)
+    func move(_ y: CGFloat, _ layout: StackRenderer.Layout, dragging: Bool = false) -> CGPoint? {
+      stacked.route(
+        CGPoint(x: 2420, y: y), layout: layout, transform: SIMD4(1, 0, 0, 0), dragging: dragging)
+    }
+    precondition(move(580, .lower) == nil)
+    precondition(move(558, .lower) == CGPoint(x: 2420, y: 559))
+    precondition(move(530, .lower) == CGPoint(x: 2420, y: 559))
+    precondition(move(563, .lower) == nil)
+    precondition(move(563, .upper) == CGPoint(x: 2420, y: -517))
+    precondition(move(550, .upper) == nil)
+    precondition(move(559, .upper) == CGPoint(x: 2420, y: 558))
+    precondition(move(590, .upper) == CGPoint(x: 2420, y: 558))
+    precondition(move(560, .upper, dragging: true) == nil)
+    precondition(move(558, .both) == nil && move(560, .both) == nil)
+    stacked.previous = CGPoint(x: 1700, y: 160)
+    precondition(move(160, .lower) == CGPoint(x: 2420, y: 1240))
+    print("Shared edge clamp, repeated motion, gesture transfer, drag and laptop entry passed")
     print("Corner placement, multiple screens, isolation, stray cursor and drag recovery passed")
     let renderer = try StackRenderer(device: MTLCreateSystemDefaultDevice()!)
     let motion = renderer.motion
@@ -306,6 +334,37 @@ import MetalKit
     renderer.verticalPixels = 0
     precondition(centerPixel(200, x: 110)[0] > 200)
     print("Slide vertical alignment, both borders and full-height reset passed")
+    renderer.rollDegrees = 1
+    renderer.horizontalPixels = 0
+    // A clockwise correction lifts the left half of the blue horizontal grid line.
+    precondition(centerPixel(100, x: 103, rowOffset: -4)[0] > 220)
+    precondition(centerPixel(100, x: 217, rowOffset: 4)[0] > 220)
+    let rotation = SlideAlignment(vertical: 0.1, degrees: 1)
+    let extent = rotation.fit * (rotation.cosine + rotation.sine * 2560 / 1080)
+    precondition(abs(extent - 0.9) < 0.001)
+    var rotatedRouter = StackPointer(
+      output: beast, lower: router.lower, upper: router.upper, laptop: mac)
+    let dx = CGFloat(rotation.fit) * 1280 / 1.8
+    let mapped = rotatedRouter.route(
+      CGPoint(x: beast.midX + dx * CGFloat(rotation.cosine), y: 540 + dx * CGFloat(rotation.sine)),
+      layout: .upper, transform: SIMD4(1, 0, 0, 0), alignment: rotation, dragging: false)!
+    precondition(
+      abs(mapped.x - router.upper.midX - 640) < 0.1 && abs(mapped.y - router.upper.midY) < 0.1)
+    renderer.rollDegrees = 0
+    renderer.horizontalPixels = 48
+    print("Clockwise correction, corner clearance and pointer alignment passed")
+    renderer.displayFrames = [
+      CGRect(x: 0, y: 0, width: 2560, height: 1080),
+      CGRect(x: 0, y: 1080, width: 2560, height: 1080),
+    ]
+    precondition(renderer.zoomPivot(CGPoint(x: 1920, y: 1890)) == SIMD2<Float>(0.5, 0.5))
+    precondition(renderer.zoomPivot(CGPoint(x: 1920, y: 810)) == .zero)
+    renderer.displayFrames = []
+    renderer.leanScale = 1.4
+    precondition(centerPixel(30, x: 21)[0] > 20)
+    renderer.leanScale = 1
+    precondition(centerPixel(30, x: 21)[0] < 12)
+    print("Slide zoom and active-screen cursor pivot passed")
     renderer.slide = false
     print("Two-stop slide timing, monotonic motion and both full-height endpoints passed")
     renderer.continuous = true

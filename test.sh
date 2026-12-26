@@ -6,5 +6,5 @@ swiftc -parse-as-library -DTESTING -module-cache-path "${TMPDIR:-/tmp}/LumenCach
 "$testdir/check"
 clang -fobjc-arc -c Virtual.m -o "$testdir/Virtual.o"
 prefs="$testdir/LumenPreferences-$(uuidgen)"
-swiftc -parse-as-library -DPREFERENCE_TEST -module-cache-path "${TMPDIR:-/tmp}/LumenCache" -import-objc-header Virtual.h Lumen.swift Stack.swift Login.swift Pointer.swift Renderer.swift PreferenceTests.swift "$testdir/Virtual.o" -o "$prefs"
+swiftc -parse-as-library -DPREFERENCE_TEST -module-cache-path "${TMPDIR:-/tmp}/LumenCache" -import-objc-header Virtual.h Lumen.swift Stack.swift Login.swift LeanCamera.swift TrackingLab/Lean.swift Pointer.swift Renderer.swift PreferenceTests.swift "$testdir/Virtual.o" -o "$prefs"
 "$prefs"

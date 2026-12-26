@@ -23,6 +23,46 @@ struct ConnectionTrigger {
   }
 }
 
+// ScreenCaptureKit can stop streams before the workspace announces sleep.
+// Retain the live session through this grace period and coalesce wake events.
+struct WakePolicy {
+  enum Action { case wait, restore, close }
+  private(set) var sleeping = false
+  private var interruptedAt: TimeInterval?
+  private var wakeTime: TimeInterval?
+
+  mutating func sleep() {
+    sleeping = true
+    wakeTime = nil
+  }
+  mutating func wake(at time: TimeInterval, live: Bool) {
+    if live && (sleeping || interruptedAt != nil) { wakeTime = time }
+    sleeping = false
+  }
+  mutating func interrupted(at time: TimeInterval) {
+    if interruptedAt == nil { interruptedAt = time }
+  }
+  mutating func clear() {
+    interruptedAt = nil
+    wakeTime = nil
+  }
+  mutating func action(at time: TimeInterval, connected: Bool) -> Action {
+    guard !sleeping else { return .wait }
+    if let wakeTime {
+      if time - wakeTime < 2 { return .wait }
+      if !connected && time - wakeTime < 15 { return .wait }
+      clear()
+      return connected ? .restore : .close
+    }
+    if let interruptedAt, time - interruptedAt >= 3 {
+      clear()
+      return .close
+    }
+    return .wait
+  }
+  var pending: Bool { sleeping || wakeTime != nil || interruptedAt != nil }
+}
+
 @MainActor final class LoginItem: ObservableObject {
   @Published private(set) var status = SMAppService.mainApp.status
   @Published private(set) var failure: String?
@@ -55,6 +95,7 @@ struct LumenMenu: View {
   @ObservedObject var stack: Stack
   @ObservedObject var session: Session
   @ObservedObject var login: LoginItem
+  @ObservedObject var lean: LeanController
 
   var body: some View {
     Text(
@@ -63,6 +104,10 @@ struct LumenMenu: View {
         : stack.active
           ? (stack.live ? "Desktops active" : "Preview active")
           : session.connected ? "VITURE Beast connected" : "Waiting for VITURE Beast")
+    if stack.canLean {
+      Toggle("Lean to zoom", isOn: Binding(get: { lean.enabled }, set: stack.setLean))
+      if lean.enabled { Button("Zero lean") { lean.zero() } }
+    }
     Button("Show Lumen…") { delegate.showControls() }.keyboardShortcut(",")
     if stack.active {
       Button(stack.live ? "Stop desktops" : "Stop preview") { Task { await stack.stop() } }

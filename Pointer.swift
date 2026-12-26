@@ -1,4 +1,32 @@
 import CoreGraphics
+import Darwin
+
+// The inverse transform is shared by pointer routing and the Metal shader.
+// Scale to fit the vertical extent of the rotated 2560 × 1080 desktop.
+struct SlideAlignment {
+  let vertical: Float
+  let cosine: Float
+  let sine: Float
+  let fit: Float
+  let zoom: Float
+  let pivot: SIMD2<Float>
+
+  init(vertical: Float = 0, degrees: Float = 0, zoom: Float = 1, pivot: SIMD2<Float> = .zero) {
+    self.zoom = zoom
+    self.pivot = pivot
+    self.vertical = vertical
+    let radians = degrees * .pi / 180
+    cosine = cos(radians)
+    sine = sin(radians)
+    fit = (1 - abs(vertical)) / (cosine + abs(sine) * (2560.0 / 1080.0))
+  }
+  // Inverse scale around the cursor in desktop-local coordinates, before rotation.
+  var zoomUniforms: SIMD4<Float> {
+    let amount = (1 - 1 / zoom)
+    return SIMD4(1 / zoom, pivot.x * amount, pivot.y * amount, 0)
+  }
+  var uniforms: SIMD4<Float> { SIMD4(vertical, cosine, sine, fit) }
+}
 
 struct StackPlacement {
   let output: CGPoint?
@@ -44,7 +72,7 @@ struct StackPointer {
 
   mutating func route(
     _ cursor: CGPoint, layout: StackRenderer.Layout,
-    transform: SIMD4<Float>, verticalOffset: CGFloat = 0, dragging: Bool
+    transform: SIMD4<Float>, alignment: SlideAlignment = SlideAlignment(), dragging: Bool
   ) -> CGPoint? {
     let last = previous
     previous = cursor
@@ -81,8 +109,13 @@ struct StackPointer {
           x: laptop.maxX - 12,
           y: laptop.minY + (last.y - source.minY) / source.height * laptop.height)
       }
-      let fit = 1 - abs(verticalOffset)
-      let y = (1 - 2 * (cursor.y - output.minY) / output.height - verticalOffset) / fit + pan
+      let fit = CGFloat(alignment.fit)
+      let x = 2 * (cursor.x - output.minX) / output.width - 1
+      let dy = 1 - 2 * (cursor.y - output.minY) / output.height - CGFloat(alignment.vertical)
+      let dx = (x - CGFloat(transform.z)) * aspect
+      let zoom = alignment.zoomUniforms
+      let localY = (CGFloat(alignment.sine) * dx + CGFloat(alignment.cosine) * dy) / fit
+      let y = localY * CGFloat(zoom.x) + CGFloat(zoom.z) + pan
       let isUpper = both ? y > 0 : top
       let frame = isUpper ? upper : lower
       let margin = both && isUpper ? max(0, CGFloat(transform.w)) : 0
@@ -90,8 +123,8 @@ struct StackPointer {
       let w = fit * h * 2560 / 1080 / aspect
       let center = both ? (isUpper ? height + gap + margin : -height - gap) : 0
       let shift = min(1 - w, max(w - 1, CGFloat(transform.z)))
-      let x = 2 * (cursor.x - output.minX) / output.width - 1
-      let u = ((x - shift) / w + 1) / 2
+      let alignedX = CGFloat(alignment.cosine) * (x - shift) - CGFloat(alignment.sine) * dy / aspect
+      let u = (alignedX / w * CGFloat(zoom.x) + CGFloat(zoom.y) + 1) / 2
       let v = ((center - y) / h + 1) / 2
       return CGPoint(
         x: frame.minX + min(frame.width - 12, max(12, u * frame.width)),
@@ -117,8 +150,20 @@ struct StackPointer {
         y: focused.minY + max(0.02, min(0.98, v)) * focused.height)
     }
     if !both && source != focused {
-      return CGPoint(
-        x: focused.minX + cursor.x - source.minX, y: focused.minY + relative * focused.height)
+      let destination: CGPoint
+      if let last, focused.contains(last) {
+        // Ordinary motion crossed the shared edge into the hidden desktop.
+        // The upper screen's maxY already belongs to the lower screen.
+        destination = CGPoint(
+          x: min(focused.maxX - 1, max(focused.minX, cursor.x)),
+          y: top ? focused.maxY - 1 : focused.minY)
+      } else {
+        // Preserve the pointer's position on a view switch or entry from the Mac.
+        destination = CGPoint(
+          x: focused.minX + cursor.x - source.minX, y: focused.minY + relative * focused.height)
+      }
+      previous = destination
+      return destination
     }
     return nil
   }

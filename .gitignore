@@ -37,3 +37,5 @@ xcuserdata/
 *.pkg
 *.xcarchive/
 *.log
+
+/TrackingLab/__pycache__/

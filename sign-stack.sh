@@ -10,7 +10,7 @@ if [[ -z "$identity" ]]; then
   fi
   identity="$identities"
 fi
-for file in "$bundle"/Contents/Frameworks/*.dylib "$bundle/Contents/MacOS/BeastBridge" "$bundle"; do
+for file in "$bundle"/Contents/Frameworks/*.dylib "$bundle/Contents/MacOS/BeastBridge" "$bundle/Contents/MacOS/LumenVision" "$bundle"; do
   codesign --force --timestamp=none --sign "$identity" "$file"
 done
 codesign --verify --deep --strict "$bundle"

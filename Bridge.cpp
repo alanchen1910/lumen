@@ -177,6 +177,8 @@ static int execute(int argc, char **argv, std::ostringstream& response) {
                 response << xr_device_provider_native_get_dof(device);
             } else if (cmd == "read") {
                 response << xr_device_provider_native_get_display_mode(device);
+            } else if (cmd == "sbs1200") {
+                rc = xr_device_provider_native_set_display_mode(device, VITURE_NATIVE_DISPLAY_MODE_3D_SBS_3840_1200_60HZ);
             } else if (cmd == "single" || cmd == "wide") {
                 int target = cmd == "single" ? VITURE_NATIVE_DISPLAY_MODE_1920_1200_60HZ :
                     VITURE_NATIVE_DISPLAY_MODE_ULTRAWIDE_3840_1200_60HZ;

@@ -18,8 +18,9 @@ cat > "$app/Info.plist" <<'PLIST'
 <key>CFBundleDisplayName</key><string>Lumen</string>
 <key>CFBundleIconFile</key><string>Lumen.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.1</string>
-<key>CFBundleVersion</key><string>4</string>
+<key>CFBundleShortVersionString</key><string>0.4.1</string>
+<key>CFBundleVersion</key><string>7</string>
+<key>NSCameraUsageDescription</key><string>Estimate lean from the VITURE Beast camera to magnify your desktop. Frames are processed locally while lean-to-zoom is enabled.</string>
 <key>LSUIElement</key><true/>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
@@ -34,13 +35,18 @@ for n in 16 32 128 256 512; do
   sips -z "$((2*n))" "$((2*n))" Assets/Lumen.png --out "$icons/icon_${n}x${n}@2x.png" >/dev/null
 done
 iconutil -c icns "$icons" -o "$app/Resources/Lumen.icns"
+if [[ ! -x .build-stack/frozen/LumenVision || TrackingLab/markerless.py -nt .build-stack/frozen/LumenVision || build-vision.sh -nt .build-stack/frozen/LumenVision ]]; then
+  ./build-vision.sh
+fi
+cp .build-stack/frozen/LumenVision "$app/MacOS/"
+cp .build-stack/frozen/Vision-Notices.txt "$app/Resources/"
 cp README.md LICENSE "$app/Resources/"
 cp -L "$sdk"/aarch64/*.dylib "$app/Frameworks/"
 cp "$sdk/LICENSE" "$app/Resources/VITURE-LICENSE.txt"
 cp "$sdk/NOTICE" "$app/Resources/VITURE-NOTICE.txt"
 clang++ -std=c++17 -target arm64-apple-macos14 -I"$sdk/include" Bridge.cpp -L"$sdk/aarch64" -lglasses -framework IOKit -framework CoreFoundation -Wl,-rpath,@executable_path/../Frameworks -o "$app/MacOS/BeastBridge"
 clang -fobjc-arc -mmacosx-version-min=14 -c Virtual.m -o "$stage/Virtual.o"
-swiftc -O -parse-as-library -module-cache-path "${TMPDIR:-/tmp}/LumenCache" -target arm64-apple-macos14 -import-objc-header Virtual.h Lumen.swift Stack.swift Login.swift Pointer.swift Renderer.swift "$stage/Virtual.o" -o "$app/MacOS/Lumen"
+swiftc -O -parse-as-library -module-cache-path "${TMPDIR:-/tmp}/LumenCache" -target arm64-apple-macos14 -import-objc-header Virtual.h Lumen.swift Stack.swift Login.swift LeanCamera.swift TrackingLab/Lean.swift Pointer.swift Renderer.swift "$stage/Virtual.o" -o "$app/MacOS/Lumen"
 ./sign-stack.sh "$stage/Lumen.app"
 mkdir -p dist
 if [[ -d dist/Lumen.app ]]; then mv dist/Lumen.app "$stage/previous.app"; fi

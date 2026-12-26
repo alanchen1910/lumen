@@ -11,9 +11,9 @@ struct StackError: LocalizedError {
 final class Feed: NSObject, SCStreamOutput, SCStreamDelegate {
   private let lock = NSLock()
   private var latest: CVPixelBuffer?
-  var failed: ((String) -> Void)?
+  var failed: ((Error) -> Void)?
   func stream(_ stream: SCStream, didStopWithError error: Error) {
-    failed?(error.localizedDescription)
+    failed?(error)
   }
   func stream(
     _ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
@@ -101,8 +101,10 @@ private let shader = """
           float2 zoom = data[2].xy;
           // Apply the same alignment to the viewport throughout the transition.
           float offset = data[3].x;
-          float fit = 1.0 - abs(offset);
-          float alignedY = (in.point.y - offset)/fit;
+          float c = data[3].y, s = data[3].z, fit = data[3].w;
+          float dy = in.point.y - offset;
+          float alignedY = (s*(in.point.x-data[2].z)*config.x + c*dy)/fit;
+          alignedY = alignedY * data[4].x + data[4].z;
           if (abs(alignedY) > 1.0) return float4(0.012,0.019,0.030,1);
           float y = alignedY + (both ? zoom.y : 0);
           top = both ? y > 0 : config.w > 2.5;
@@ -116,7 +118,8 @@ private let shader = """
           }
           float w = fit * h * 2560.0/1080.0 / config.x;
           float shift = clamp(data[2].z, w-1.0, 1.0-w);
-          uv = float2((in.point.x-shift)/w, (center-y)/h)*0.5+0.5;
+          float alignedX = c*(in.point.x-shift) - s*dy/config.x;
+          uv = float2(alignedX/w * data[4].x + data[4].y, (center-y)/h)*0.5+0.5;
       } else {
           float3 ray=normalize(float3(in.point.x*0.48,in.point.y*0.48/config.x,1));
           float cr=cos(config.z), sr=sin(config.z);
@@ -189,7 +192,8 @@ struct TiltSwitch {
 
 final class StackRenderer: NSObject, MTKViewDelegate {
   let motion = Motion()
-  let feeds = [Feed(), Feed()]
+  private(set) var feeds = [Feed(), Feed()]
+  func renewFeeds() { feeds = [Feed(), Feed()] }
   let view: MTKView
   private let queue: MTLCommandQueue
   private let pipeline: MTLRenderPipelineState
@@ -242,6 +246,18 @@ final class StackRenderer: NSObject, MTKViewDelegate {
   }
   var horizontalPixels: Float = 0
   var verticalPixels: Float = 0
+  var rollDegrees: Float = 0
+  var leanScale: Float = 1
+  func zoomPivot(_ pointer: CGPoint?) -> SIMD2<Float> {
+    guard let pointer, displayFrames.count == 2, layout == .lower || layout == .upper else {
+      return .zero
+    }
+    let frame = displayFrames[layout == .upper ? 1 : 0]
+    guard frame.contains(pointer) else { return .zero }
+    return SIMD2(
+      Float(2 * (pointer.x - frame.midX) / frame.width),
+      Float(2 * (pointer.y - frame.midY) / frame.height))
+  }
   var zoom: Float = 1
   var pan: Float = 0
   var displayFrames: [CGRect] = []
@@ -443,17 +459,22 @@ final class StackRenderer: NSObject, MTKViewDelegate {
       renderedLayout = .both
       transform = SIMD4(1 / 0.495, position, transform.z, -1)
     }
-    let verticalOffset = slide && fullHeight && motion.hasRecenter ? verticalPixels / 600 : 0
+    let corrected = slide && fullHeight && motion.hasRecenter
+    let alignment = SlideAlignment(
+      vertical: corrected ? verticalPixels / 600 : 0,
+      degrees: corrected ? rollDegrees : 0,
+      zoom: slide && fullHeight && layout != .both ? leanScale : 1,
+      pivot: zoomPivot(pointer))
     let params = [
       SIMD4<Float>(
         angles.x * (invertYaw ? -1 : 1), angles.y * (invertPitch ? -1 : 1) + offset, halfWidth, gap),
       SIMD4<Float>(
         aspect, preview ? 1 : 0, angles.z, Float(renderedLayout.rawValue)),
-      transform, SIMD4<Float>(verticalOffset, 0, 0, 0),
+      transform, alignment.uniforms, alignment.zoomUniforms,
     ]
     if pointerRouter != nil, let cursor = CGEvent(source: nil)?.location,
       let destination = pointerRouter?.route(
-        cursor, layout: layout, transform: params[2], verticalOffset: CGFloat(verticalOffset),
+        cursor, layout: layout, transform: params[2], alignment: alignment,
         dragging: NSEvent.pressedMouseButtons != 0)
     {
       CGWarpMouseCursorPosition(destination)
